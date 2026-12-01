@@ -1,12 +1,23 @@
 // Slow EMA trend rider for btc-race-24h-20261201-1800 (bars-replay/v1, CBBTC/USDC).
 //
-// Strategy (3 rules, all deterministic, no clock / randomness / environment):
+// Strategy (4 rules, all deterministic, no clock / randomness / environment):
 //   1. Trend filter: EMA(30) vs EMA(90) on minute closes. Go full long when the fast
 //      EMA sits more than 20 bps above the slow one; exit fully when it sits more than
 //      20 bps below. Symmetric 20 bps hysteresis on both sides.
 //   2. Trailing stop: once long, track the peak close since entry; exit fully if price
 //      falls 120 bps below that peak (locks in a run, caps a reversal).
-//   3. Full size, long only: every buy spends all cash, every sell sells the whole
+//   3. Sticky stop exits: a trailing-stop exit is not a pause. After one, the bot
+//      re-enters only once price has reclaimed the close it stopped out at (with
+//      the trend filter still green). Without this, the level-triggered entry
+//      re-buys the very next bar after a stop-out while the EMA gap is still
+//      above +20 bps, and a grinding slide then churns stop-out / re-buy cycles
+//      at ~32 bps a round trip each — the same fee bleed that kills every
+//      high-frequency variant on this market. The reclaim rule turns the stop
+//      from a churn trigger into real insurance: it only lets the bot back in
+//      after the market has proved the dip was a dip. The gate clears if the
+//      trend fully reverses while flat (gap below -20 bps), so a fresh uptrend
+//      is never asked to reclaim the old trend's stop-out high.
+//   4. Full size, long only: every buy spends all cash, every sell sells the whole
 //      position. One symbol, one position, at most one order per bar.
 //
 // Why slow, not fast: the dev window (1,440 bars, BTC +2.87%) was backtested with a
@@ -38,6 +49,7 @@ const slowAlpha = 2 / (SLOW_SPAN + 1);
 let emaFast: number | null = null;
 let emaSlow: number | null = null;
 let peakSinceEntry: number | null = null;
+let reclaimPrice: number | null = null; // close we stopped out at; re-entry needs a reclaim of it
 let barsSeen = 0;
 
 function closeUsdc(state: BarsState): number | null {
@@ -60,11 +72,19 @@ await runBars({
     const pos = state.positions.get(SYMBOL);
 
     if (pos === undefined) {
-      if (gapBps > THRESHOLD_BPS) {
+      // A full trend reversal while flat makes a pending reclaim stale: the
+      // stop-out belonged to the old trend, so a fresh uptrend afterwards
+      // must not have to reclaim that old high before it can enter.
+      if (gapBps < -THRESHOLD_BPS) reclaimPrice = null;
+      // Re-entry after a trailing-stop exit waits for a reclaim of the
+      // stop-out close; a fresh trend (no stop-out pending) enters on the
+      // EMA gap alone.
+      if (gapBps > THRESHOLD_BPS && (reclaimPrice === null || close >= reclaimPrice)) {
         const room = state.weightRoom(SYMBOL);
         const spend = state.cash < room ? state.cash : room;
         if (spend < BigInt(state.hello.fees.min_notional_quote_units)) return [];
         peakSinceEntry = close;
+        reclaimPrice = null;
         return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS }];
       }
       return [];
@@ -73,7 +93,11 @@ await runBars({
     // Long: update the trailing peak, exit on stop or on trend reversal.
     if (peakSinceEntry === null || close > peakSinceEntry) peakSinceEntry = close;
     const drawdownBps = ((peakSinceEntry - close) / peakSinceEntry) * 1e4;
-    if (drawdownBps >= TRAIL_STOP_BPS || gapBps < -THRESHOLD_BPS) {
+    const stoppedOut = drawdownBps >= TRAIL_STOP_BPS;
+    if (stoppedOut || gapBps < -THRESHOLD_BPS) {
+      // Only a stop-out arms the reclaim gate: an EMA-reversal exit already
+      // means the trend signal has reset, so the next entry is a fresh cross.
+      if (stoppedOut) reclaimPrice = close;
       peakSinceEntry = null;
       return [{ side: 'sell', symbol: SYMBOL, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
     }

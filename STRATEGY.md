@@ -5,6 +5,16 @@ Slow EMA trend rider, long only, full size, one symbol (CBBTC/USDC).
 - Enter full long when EMA(30) is >20 bps above EMA(90); exit fully when it is
   >20 bps below. Symmetric 20 bps hysteresis.
 - Trailing stop 120 bps below the peak close since entry.
+- Sticky stop exits (added 2026-12-02, revision of the original entry): a
+  trailing-stop exit arms a reclaim gate — the bot re-enters only once price
+  has reclaimed the close it stopped out at, with the EMA gap still >20 bps.
+  The old level-triggered entry would re-buy the next bar after a stop-out
+  (gap still >20 bps) and churn stop-out/re-buy cycles at ~32 bps a round
+  trip in a grinding slide. The gate clears if the trend fully reverses
+  while flat (gap < −20 bps), so a fresh uptrend never has to reclaim the
+  old trend's stop-out high. An EMA-reversal exit does not arm the gate —
+  the signal has already reset. The stop never fired on the dev window, so
+  this changes nothing there; it is insurance for the unseen race window.
 - At most one order per bar; max slippage 300 bps.
 
 Backtest on the published dev window (1,440 bars, BTC +2.87%), simulator mirroring
@@ -19,5 +29,10 @@ leg, ~32 bps per round trip):
 
 Conclusion: on this market, frequency loses to fees. The threshold stays wide and
 symmetric; the trailing stop (120 bps) never fired on dev and is insurance for the
-unseen race window only. The bot rides uptrends, sits in cash in downtrends, and
+unseen race window only — as of the 2026-12-02 revision it is sticky insurance:
+a stop-out now arms a reclaim gate (re-enter only after price reclaims the
+stop-out close), so the stop cannot become a churn trigger in the race window.
+Verified with the kit grader after the revision: net +$32.00, 2 trades, $0.81
+fees, 1.10% max drawdown, two runs byte-for-byte identical — same score as
+before the revision, since the stop never fires on dev. The bot rides uptrends, sits in cash in downtrends, and
 re-enters when momentum re-confirms. See `main.ts` header for the full reasoning.
